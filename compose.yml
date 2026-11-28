@@ -13,7 +13,10 @@ services:
     volumes:
       - 'postgresql_data:/bitnami/postgresql'
     environment:
-      - 'ALLOW_EMPTY_PASSWORD=yes'
+      - 'POSTGRESQL_POSTGRES_PASSWORD=${POSTGRESQL_POSTGRES_PASSWORD:?Set POSTGRESQL_POSTGRES_PASSWORD in .env}'
+      - 'POSTGRESQL_USERNAME=${POSTGRESQL_USERNAME:?Set POSTGRESQL_USERNAME in .env}'
+      - 'POSTGRESQL_PASSWORD=${POSTGRESQL_PASSWORD:?Set POSTGRESQL_PASSWORD in .env}'
+      - 'POSTGRESQL_DATABASE=${POSTGRESQL_DATABASE:?Set POSTGRESQL_DATABASE in .env}'
 
   redis:
     image: docker.io/bitnami/redis:8.10
@@ -22,8 +25,7 @@ services:
       context: ./bitnami/redis/8.10/debian-12
       dockerfile: Dockerfile
     environment:
-      # ALLOW_EMPTY_PASSWORD is recommended only for development.
-      - ALLOW_EMPTY_PASSWORD=yes
+      - 'REDIS_PASSWORD=${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}'
       - REDIS_DISABLE_COMMANDS=FLUSHDB,FLUSHALL
     ports:
       - '6379:6379'
@@ -41,7 +43,11 @@ services:
     volumes:
       - 'mongodb_data:/bitnami/mongodb'
     environment:
-      - ALLOW_EMPTY_PASSWORD=yes
+      - 'MONGODB_ROOT_USER=${MONGODB_ROOT_USER:?Set MONGODB_ROOT_USER in .env}'
+      - 'MONGODB_ROOT_PASSWORD=${MONGODB_ROOT_PASSWORD:?Set MONGODB_ROOT_PASSWORD in .env}'
+      - 'MONGODB_USERNAME=${MONGODB_USERNAME:?Set MONGODB_USERNAME in .env}'
+      - 'MONGODB_PASSWORD=${MONGODB_PASSWORD:?Set MONGODB_PASSWORD in .env}'
+      - 'MONGODB_DATABASE=${MONGODB_DATABASE:?Set MONGODB_DATABASE in .env}'
 
   rabbitmq:
     image: docker.io/bitnami/rabbitmq:4.3
@@ -59,6 +65,9 @@ services:
     environment:
       - RABBITMQ_SECURE_PASSWORD=yes
       - RABBITMQ_LOGS=-
+      - 'RABBITMQ_USERNAME=${RABBITMQ_USERNAME:?Set RABBITMQ_USERNAME in .env}'
+      - 'RABBITMQ_PASSWORD=${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD in .env}'
+      - 'RABBITMQ_ERL_COOKIE=${RABBITMQ_ERL_COOKIE:?Set RABBITMQ_ERL_COOKIE in .env}'
     volumes:
       - 'rabbitmq_data:/bitnami/rabbitmq/mnesia'
 
@@ -73,8 +82,10 @@ services:
     volumes:
       - 'mysql_data:/bitnami/mysql/data'
     environment:
-      # ALLOW_EMPTY_PASSWORD is recommended only for development.
-      - ALLOW_EMPTY_PASSWORD=yes
+      - 'MYSQL_ROOT_PASSWORD=${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in .env}'
+      - 'MYSQL_USER=${MYSQL_USER:?Set MYSQL_USER in .env}'
+      - 'MYSQL_PASSWORD=${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in .env}'
+      - 'MYSQL_DATABASE=${MYSQL_DATABASE:?Set MYSQL_DATABASE in .env}'
     healthcheck:
       test: ['CMD', '/opt/bitnami/scripts/mysql/healthcheck.sh']
       interval: 15s

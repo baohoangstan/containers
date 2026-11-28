@@ -66,6 +66,20 @@ use `docker.io/bitnami/minideb:bookworm` as their base image. Docker must be
 running, and a recent Docker Compose v2 / BuildKit is required (the Dockerfiles
 use build-secret environment mounts).
 
+Before using either root Compose file (`compose.yml` or `compose.example.yml`),
+copy the credential template and replace its development-only passwords:
+
+```console
+cp .env.example .env
+```
+
+Compose automatically reads `.env` for variable interpolation; each service
+receives only its own credentials. Missing or empty credential variables fail
+configuration validation. `.env` is ignored by Git and must not be committed.
+Database initialization settings apply to new data directories; changing `.env`
+does not rotate credentials in existing databases. Update existing accounts
+through the application's supported credential-management procedure.
+
 > [!WARNING]
 > Redis, MongoDB, and MySQL versions differ from the older root Compose stack.
 > Back up existing data and follow each application's supported upgrade path
@@ -121,7 +135,7 @@ These steps build **container images from this repository**, not the application
 from upstream source code. The Dockerfiles still download checksum-verified
 Bitnami component archives and install Debian packages, so network access and
 availability of those artifacts are required even with a locally built base.
-Empty passwords in this Compose stack are for local development only.
+The example credentials are for local development only; replace them before use.
 
 ### Run an individual application
 
