@@ -60,18 +60,22 @@ docker build -t bitnami/APP .
 
 ### Build the root Compose stack locally
 
-The root `compose.yml` builds PostgreSQL 18, Redis 8.10, MongoDB 9.0,
+The root `compose.example.yml` builds PostgreSQL 18, Redis 8.10, MongoDB 9.0,
 RabbitMQ 4.3, and MySQL 26.7 from the Dockerfiles in this checkout. All five
 use `docker.io/bitnami/minideb:bookworm` as their base image. Docker must be
 running, and a recent Docker Compose v2 / BuildKit is required (the Dockerfiles
 use build-secret environment mounts).
 
-Before using either root Compose file (`compose.yml` or `compose.example.yml`),
-copy the credential template and replace its development-only passwords:
+Copy the Compose and credential templates, then replace the development-only
+passwords in `.env`:
 
 ```console
+cp compose.example.yml compose.yml
 cp .env.example .env
 ```
+
+The local `compose.yml` is ignored by Git. The commands below use this local
+copy; alternatively, use `-f compose.example.yml` to run the template directly.
 
 Compose automatically reads `.env` for variable interpolation; each service
 receives only its own credentials. Missing or empty credential variables fail
@@ -83,7 +87,7 @@ through the application's supported credential-management procedure.
 > [!WARNING]
 > Redis, MongoDB, and MySQL versions differ from the older root Compose stack.
 > Back up existing data and follow each application's supported upgrade path
-> before reusing its named volume. Do not delete volumes to work around an
+> before reusing its data directory. Do not delete data to work around an
 > incompatible upgrade unless the data is disposable.
 
 1. Prepare the shared base image. Normally, pull it once:
