@@ -1,0 +1,453 @@
+# Copyright Broadcom, Inc. All Rights Reserved.
+# SPDX-License-Identifier: APACHE-2.0
+
+# Replication / clustering topology built from the local Bitnami build contexts.
+#
+# Usage:
+#   cp replica.env.example replica.env      # then change the placeholders
+#   docker compose -f compose.replica.example.yml --env-file replica.env up -d --build
+#
+# Every credential is required (fail-closed) and read from replica.env through
+# --env-file. Credentials are applied only when a node initializes an empty
+# data volume; later edits do not rotate existing accounts.
+#
+# Published ports are bound to 127.0.0.1 only and use alternate host ports so
+# they do not collide with the standalone compose.example.yml stack:
+#   PostgreSQL primary 15432, Redis primary 16379, MySQL primary 13306,
+#   MongoDB 37017/37018/37019, RabbitMQ node 1 AMQP 15673 + management 25673.
+# Replicas/other RabbitMQ nodes are reachable only on the compose network.
+#
+# Healthchecks only prove that a node accepts connections (bootstrap liveness).
+# They do NOT prove that replication is caught up; inspect replication state
+# with each product's own tooling.
+
+name: containers-replica
+
+x-postgresql-base: &postgresql-base
+  image: docker.io/bitnami/postgresql:18
+  pull_policy: build
+  build:
+    context: ./bitnami/postgresql/18/debian-12
+    dockerfile: Dockerfile
+  restart: unless-stopped
+
+x-redis-base: &redis-base
+  image: docker.io/bitnami/redis:8.10
+  pull_policy: build
+  build:
+    context: ./bitnami/redis/8.10/debian-12
+    dockerfile: Dockerfile
+  restart: unless-stopped
+
+x-mongodb-base: &mongodb-base
+  image: docker.io/bitnami/mongodb:9.0
+  pull_policy: build
+  build:
+    context: ./bitnami/mongodb/9.0/debian-12
+    dockerfile: Dockerfile
+  restart: unless-stopped
+
+x-rabbitmq-base: &rabbitmq-base
+  image: docker.io/bitnami/rabbitmq:4.3
+  pull_policy: build
+  build:
+    context: ./bitnami/rabbitmq/4.3/debian-12
+    dockerfile: Dockerfile
+  restart: unless-stopped
+
+x-mysql-base: &mysql-base
+  image: docker.io/bitnami/mysql:26.7
+  pull_policy: build
+  build:
+    context: ./bitnami/mysql/26.7/debian-12
+    dockerfile: Dockerfile
+  restart: unless-stopped
+
+# Health command shared by the MongoDB secondaries. It authenticates locally
+# (replica-set data and users are synced from the primary) and succeeds only
+# when this member is SECONDARY (state 2) AND already holds voting rights
+# (votes > 0 and priority > 0). The Bitnami bootstrap adds a secondary with
+# votes/priority 0 and grants voting rights in a later reconfig; gating the
+# next member on this avoids concurrent replica-set reconfigurations.
+x-mongodb-secondary-health: &mongodb-secondary-health
+  test:
+    - CMD-SHELL
+    - >-
+      mongosh --quiet --host 127.0.0.1 --port 27017
+      -u "$$MONGODB_INITIAL_PRIMARY_ROOT_USER"
+      -p "$$MONGODB_INITIAL_PRIMARY_ROOT_PASSWORD"
+      --authenticationDatabase admin
+      --eval 'const me = rs.status().members.find(m => m.self);
+      const cm = rs.conf().members.find(m => m.host === me.name);
+      quit(me.state === 2 && cm.votes > 0 && cm.priority > 0 ? 0 : 1)'
+  interval: 15s
+  timeout: 10s
+  retries: 20
+  start_period: 60s
+
+services:
+  # ---------------------------------------------------------------- PostgreSQL
+  postgresql-primary:
+    <<: *postgresql-base
+    hostname: postgresql-primary
+    # Optional limits; uncomment and tune for your host and workload.
+    # cpus: '2.0'
+    # mem_limit: 2g
+    ports:
+      - '127.0.0.1:15432:5432'
+    volumes:
+      - postgresql_primary_data:/bitnami/postgresql
+    environment:
+      - POSTGRESQL_REPLICATION_MODE=master
+      - 'POSTGRESQL_REPLICATION_USER=${POSTGRESQL_REPLICATION_USER:?Set POSTGRESQL_REPLICATION_USER in replica.env}'
+      - 'POSTGRESQL_REPLICATION_PASSWORD=${POSTGRESQL_REPLICATION_PASSWORD:?Set POSTGRESQL_REPLICATION_PASSWORD in replica.env}'
+      - 'POSTGRESQL_POSTGRES_PASSWORD=${POSTGRESQL_POSTGRES_PASSWORD:?Set POSTGRESQL_POSTGRES_PASSWORD in replica.env}'
+      - 'POSTGRESQL_USERNAME=${POSTGRESQL_USERNAME:?Set POSTGRESQL_USERNAME in replica.env}'
+      - 'POSTGRESQL_PASSWORD=${POSTGRESQL_PASSWORD:?Set POSTGRESQL_PASSWORD in replica.env}'
+      - 'POSTGRESQL_DATABASE=${POSTGRESQL_DATABASE:?Set POSTGRESQL_DATABASE in replica.env}'
+    healthcheck:
+      # Probe the container's own (non-loopback) address. The temporary
+      # bootstrap server only listens on localhost, so a 127.0.0.1 probe could
+      # report ready before initialization has finished.
+      test: ['CMD-SHELL', 'pg_isready -q -h "$$(hostname)" -p 5432']
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  postgresql-replica:
+    <<: *postgresql-base
+    hostname: postgresql-replica
+    # Optional limits; uncomment and tune for your host and workload.
+    # cpus: '2.0'
+    # mem_limit: 2g
+    depends_on:
+      postgresql-primary:
+        condition: service_healthy
+    volumes:
+      - postgresql_replica_data:/bitnami/postgresql
+    environment:
+      - POSTGRESQL_REPLICATION_MODE=slave
+      - POSTGRESQL_MASTER_HOST=postgresql-primary
+      - POSTGRESQL_MASTER_PORT_NUMBER=5432
+      - 'POSTGRESQL_REPLICATION_USER=${POSTGRESQL_REPLICATION_USER:?Set POSTGRESQL_REPLICATION_USER in replica.env}'
+      - 'POSTGRESQL_REPLICATION_PASSWORD=${POSTGRESQL_REPLICATION_PASSWORD:?Set POSTGRESQL_REPLICATION_PASSWORD in replica.env}'
+      # The image validates these on every node even though the replica copies
+      # its roles and databases from the primary via pg_basebackup.
+      - 'POSTGRESQL_USERNAME=${POSTGRESQL_USERNAME:?Set POSTGRESQL_USERNAME in replica.env}'
+      - 'POSTGRESQL_PASSWORD=${POSTGRESQL_PASSWORD:?Set POSTGRESQL_PASSWORD in replica.env}'
+      - 'POSTGRESQL_DATABASE=${POSTGRESQL_DATABASE:?Set POSTGRESQL_DATABASE in replica.env}'
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -q -h "$$(hostname)" -p 5432']
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  # --------------------------------------------------------------------- Redis
+  redis-primary:
+    <<: *redis-base
+    hostname: redis-primary
+    # Optional limits; leave headroom above Redis maxmemory when enabled.
+    # cpus: '1.0'
+    # mem_limit: 512m
+    ports:
+      - '127.0.0.1:16379:6379'
+    volumes:
+      - redis_primary_data:/bitnami/redis/data
+    environment:
+      - REDIS_REPLICATION_MODE=master
+      - 'REDIS_PASSWORD=${REDIS_PASSWORD:?Set REDIS_PASSWORD in replica.env}'
+    healthcheck:
+      test: ['CMD-SHELL', 'REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli -h 127.0.0.1 -p 6379 ping | grep -q PONG']
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+  redis-replica:
+    <<: *redis-base
+    hostname: redis-replica
+    # Optional limits; leave headroom above Redis maxmemory when enabled.
+    # cpus: '1.0'
+    # mem_limit: 512m
+    depends_on:
+      redis-primary:
+        condition: service_healthy
+    volumes:
+      - redis_replica_data:/bitnami/redis/data
+    environment:
+      - REDIS_REPLICATION_MODE=replica
+      - REDIS_MASTER_HOST=redis-primary
+      - REDIS_MASTER_PORT_NUMBER=6379
+      - 'REDIS_MASTER_PASSWORD=${REDIS_PASSWORD:?Set REDIS_PASSWORD in replica.env}'
+      - 'REDIS_PASSWORD=${REDIS_PASSWORD:?Set REDIS_PASSWORD in replica.env}'
+    healthcheck:
+      test: ['CMD-SHELL', 'REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli -h 127.0.0.1 -p 6379 ping | grep -q PONG']
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+  # ------------------------------------------------------------------- MongoDB
+  # Start order: primary -> secondary-1 -> secondary-2. Members are added one
+  # at a time (each is added without votes, then granted voting rights by a
+  # replica-set reconfig), so the chain avoids concurrent reconfigurations.
+  # Secondaries carry MONGODB_INITIAL_PRIMARY_ROOT_* instead of
+  # MONGODB_ROOT_PASSWORD, which the image rejects on non-primary nodes.
+  # The replica set advertises the internal hostnames below, so clients on the
+  # host should connect with directConnection=true to a published port.
+  mongodb-primary:
+    <<: *mongodb-base
+    hostname: mongodb-primary
+    # Optional limits; uncomment and tune for your host and workload.
+    # cpus: '2.0'
+    # mem_limit: 2g
+    ports:
+      - '127.0.0.1:37017:27017'
+    volumes:
+      - mongodb_primary_data:/bitnami/mongodb
+    environment:
+      - MONGODB_REPLICA_SET_MODE=primary
+      - MONGODB_ADVERTISED_HOSTNAME=mongodb-primary
+      - 'MONGODB_REPLICA_SET_NAME=${MONGODB_REPLICA_SET_NAME:?Set MONGODB_REPLICA_SET_NAME in replica.env}'
+      - 'MONGODB_REPLICA_SET_KEY=${MONGODB_REPLICA_SET_KEY:?Set MONGODB_REPLICA_SET_KEY in replica.env}'
+      - 'MONGODB_ROOT_USER=${MONGODB_ROOT_USER:?Set MONGODB_ROOT_USER in replica.env}'
+      - 'MONGODB_ROOT_PASSWORD=${MONGODB_ROOT_PASSWORD:?Set MONGODB_ROOT_PASSWORD in replica.env}'
+      - 'MONGODB_USERNAME=${MONGODB_USERNAME:?Set MONGODB_USERNAME in replica.env}'
+      - 'MONGODB_PASSWORD=${MONGODB_PASSWORD:?Set MONGODB_PASSWORD in replica.env}'
+      - 'MONGODB_DATABASE=${MONGODB_DATABASE:?Set MONGODB_DATABASE in replica.env}'
+    healthcheck:
+      # Authenticated check: ready only when this node reports itself as the
+      # writable primary of a named replica set (not just a TCP listener).
+      test:
+        - CMD-SHELL
+        - >-
+          mongosh --quiet --host 127.0.0.1 --port 27017
+          -u "$$MONGODB_ROOT_USER" -p "$$MONGODB_ROOT_PASSWORD"
+          --authenticationDatabase admin
+          --eval 'const h = db.hello();
+          quit(h.isWritablePrimary === true && h.setName ? 0 : 1)'
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 60s
+
+  mongodb-secondary-1:
+    <<: *mongodb-base
+    hostname: mongodb-secondary-1
+    # Optional limits; uncomment and tune for your host and workload.
+    # cpus: '2.0'
+    # mem_limit: 2g
+    depends_on:
+      mongodb-primary:
+        condition: service_healthy
+    ports:
+      - '127.0.0.1:37018:27017'
+    volumes:
+      - mongodb_secondary_1_data:/bitnami/mongodb
+    environment:
+      - MONGODB_REPLICA_SET_MODE=secondary
+      - MONGODB_ADVERTISED_HOSTNAME=mongodb-secondary-1
+      - MONGODB_INITIAL_PRIMARY_HOST=mongodb-primary
+      - MONGODB_INITIAL_PRIMARY_PORT_NUMBER=27017
+      - 'MONGODB_REPLICA_SET_NAME=${MONGODB_REPLICA_SET_NAME:?Set MONGODB_REPLICA_SET_NAME in replica.env}'
+      - 'MONGODB_REPLICA_SET_KEY=${MONGODB_REPLICA_SET_KEY:?Set MONGODB_REPLICA_SET_KEY in replica.env}'
+      - 'MONGODB_ROOT_USER=${MONGODB_ROOT_USER:?Set MONGODB_ROOT_USER in replica.env}'
+      - 'MONGODB_INITIAL_PRIMARY_ROOT_USER=${MONGODB_ROOT_USER:?Set MONGODB_ROOT_USER in replica.env}'
+      - 'MONGODB_INITIAL_PRIMARY_ROOT_PASSWORD=${MONGODB_ROOT_PASSWORD:?Set MONGODB_ROOT_PASSWORD in replica.env}'
+    healthcheck: *mongodb-secondary-health
+
+  mongodb-secondary-2:
+    <<: *mongodb-base
+    hostname: mongodb-secondary-2
+    # Optional limits; uncomment and tune for your host and workload.
+    # cpus: '2.0'
+    # mem_limit: 2g
+    depends_on:
+      mongodb-primary:
+        condition: service_healthy
+      mongodb-secondary-1:
+        condition: service_healthy
+    ports:
+      - '127.0.0.1:37019:27017'
+    volumes:
+      - mongodb_secondary_2_data:/bitnami/mongodb
+    environment:
+      - MONGODB_REPLICA_SET_MODE=secondary
+      - MONGODB_ADVERTISED_HOSTNAME=mongodb-secondary-2
+      - MONGODB_INITIAL_PRIMARY_HOST=mongodb-primary
+      - MONGODB_INITIAL_PRIMARY_PORT_NUMBER=27017
+      - 'MONGODB_REPLICA_SET_NAME=${MONGODB_REPLICA_SET_NAME:?Set MONGODB_REPLICA_SET_NAME in replica.env}'
+      - 'MONGODB_REPLICA_SET_KEY=${MONGODB_REPLICA_SET_KEY:?Set MONGODB_REPLICA_SET_KEY in replica.env}'
+      - 'MONGODB_ROOT_USER=${MONGODB_ROOT_USER:?Set MONGODB_ROOT_USER in replica.env}'
+      - 'MONGODB_INITIAL_PRIMARY_ROOT_USER=${MONGODB_ROOT_USER:?Set MONGODB_ROOT_USER in replica.env}'
+      - 'MONGODB_INITIAL_PRIMARY_ROOT_PASSWORD=${MONGODB_ROOT_PASSWORD:?Set MONGODB_ROOT_PASSWORD in replica.env}'
+    healthcheck: *mongodb-secondary-health
+
+  # ------------------------------------------------------------------ RabbitMQ
+  # A RabbitMQ cluster shares metadata only. It does not replicate messages:
+  # clients must declare durable quorum queues for replicated message data.
+  # Node 1 is the management ("stats") node; nodes 2 and 3 are disc nodes that
+  # join rabbit@rabbitmq-1 and do not run the management UI.
+  rabbitmq-1:
+    <<: *rabbitmq-base
+    hostname: rabbitmq-1
+    # Optional limits; uncomment and tune for your host and workload.
+    # cpus: '1.0'
+    # mem_limit: 1g
+    ports:
+      - '127.0.0.1:15673:5672'
+      - '127.0.0.1:25673:15672'
+    volumes:
+      - rabbitmq_1_data:/bitnami/rabbitmq/mnesia
+    environment:
+      - RABBITMQ_SECURE_PASSWORD=yes
+      - RABBITMQ_LOGS=-
+      - RABBITMQ_NODE_TYPE=stats
+      - RABBITMQ_NODE_NAME=rabbit@rabbitmq-1
+      - 'RABBITMQ_USERNAME=${RABBITMQ_USERNAME:?Set RABBITMQ_USERNAME in replica.env}'
+      - 'RABBITMQ_PASSWORD=${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD in replica.env}'
+      - 'RABBITMQ_ERL_COOKIE=${RABBITMQ_ERL_COOKIE:?Set RABBITMQ_ERL_COOKIE in replica.env}'
+    healthcheck:
+      # check_running verifies the RabbitMQ application, not just the Erlang VM.
+      test: ['CMD-SHELL', 'rabbitmq-diagnostics -q check_running']
+      interval: 15s
+      timeout: 10s
+      retries: 12
+      start_period: 60s
+
+  rabbitmq-2:
+    <<: *rabbitmq-base
+    hostname: rabbitmq-2
+    # Optional limits; uncomment and tune for your host and workload.
+    # cpus: '1.0'
+    # mem_limit: 1g
+    depends_on:
+      rabbitmq-1:
+        condition: service_healthy
+    volumes:
+      - rabbitmq_2_data:/bitnami/rabbitmq/mnesia
+    environment:
+      - RABBITMQ_SECURE_PASSWORD=yes
+      - RABBITMQ_LOGS=-
+      - RABBITMQ_NODE_TYPE=queue-disc
+      - RABBITMQ_NODE_NAME=rabbit@rabbitmq-2
+      - RABBITMQ_CLUSTER_NODE_NAME=rabbit@rabbitmq-1
+      - 'RABBITMQ_USERNAME=${RABBITMQ_USERNAME:?Set RABBITMQ_USERNAME in replica.env}'
+      - 'RABBITMQ_PASSWORD=${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD in replica.env}'
+      - 'RABBITMQ_ERL_COOKIE=${RABBITMQ_ERL_COOKIE:?Set RABBITMQ_ERL_COOKIE in replica.env}'
+    healthcheck:
+      # check_running verifies the RabbitMQ application, not just the Erlang VM.
+      test: ['CMD-SHELL', 'rabbitmq-diagnostics -q check_running']
+      interval: 15s
+      timeout: 10s
+      retries: 12
+      start_period: 60s
+
+  rabbitmq-3:
+    <<: *rabbitmq-base
+    hostname: rabbitmq-3
+    # Optional limits; uncomment and tune for your host and workload.
+    # cpus: '1.0'
+    # mem_limit: 1g
+    depends_on:
+      rabbitmq-1:
+        condition: service_healthy
+    volumes:
+      - rabbitmq_3_data:/bitnami/rabbitmq/mnesia
+    environment:
+      - RABBITMQ_SECURE_PASSWORD=yes
+      - RABBITMQ_LOGS=-
+      - RABBITMQ_NODE_TYPE=queue-disc
+      - RABBITMQ_NODE_NAME=rabbit@rabbitmq-3
+      - RABBITMQ_CLUSTER_NODE_NAME=rabbit@rabbitmq-1
+      - 'RABBITMQ_USERNAME=${RABBITMQ_USERNAME:?Set RABBITMQ_USERNAME in replica.env}'
+      - 'RABBITMQ_PASSWORD=${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD in replica.env}'
+      - 'RABBITMQ_ERL_COOKIE=${RABBITMQ_ERL_COOKIE:?Set RABBITMQ_ERL_COOKIE in replica.env}'
+    healthcheck:
+      # check_running verifies the RabbitMQ application, not just the Erlang VM.
+      test: ['CMD-SHELL', 'rabbitmq-diagnostics -q check_running']
+      interval: 15s
+      timeout: 10s
+      retries: 12
+      start_period: 60s
+
+  # --------------------------------------------------------------------- MySQL
+  # Explicit, stable server IDs: the image otherwise picks a random 3-digit
+  # --server-id on every start. MYSQL_EXTRA_FLAGS is appended last and wins.
+  mysql-primary:
+    <<: *mysql-base
+    hostname: mysql-primary
+    # Optional limits; uncomment and tune for your host and workload.
+    # cpus: '2.0'
+    # mem_limit: 2g
+    ports:
+      - '127.0.0.1:13306:3306'
+    volumes:
+      - mysql_primary_data:/bitnami/mysql/data
+    environment:
+      - MYSQL_REPLICATION_MODE=master
+      - MYSQL_EXTRA_FLAGS=--server-id=1
+      - 'MYSQL_REPLICATION_USER=${MYSQL_REPLICATION_USER:?Set MYSQL_REPLICATION_USER in replica.env}'
+      - 'MYSQL_REPLICATION_PASSWORD=${MYSQL_REPLICATION_PASSWORD:?Set MYSQL_REPLICATION_PASSWORD in replica.env}'
+      - 'MYSQL_ROOT_PASSWORD=${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in replica.env}'
+      - 'MYSQL_USER=${MYSQL_USER:?Set MYSQL_USER in replica.env}'
+      - 'MYSQL_PASSWORD=${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in replica.env}'
+      - 'MYSQL_DATABASE=${MYSQL_DATABASE:?Set MYSQL_DATABASE in replica.env}'
+    healthcheck:
+      # The bootstrap server binds 127.0.0.1 only, so ping the container's own
+      # address instead of the image's 0.0.0.0 healthcheck.sh to avoid a
+      # false-ready result during initialization.
+      test: ['CMD-SHELL', 'MYSQL_PWD="$$MYSQL_ROOT_PASSWORD" mysqladmin -uroot -h "$$(hostname)" ping']
+      interval: 15s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  mysql-replica:
+    <<: *mysql-base
+    hostname: mysql-replica
+    # Optional limits; uncomment and tune for your host and workload.
+    # cpus: '2.0'
+    # mem_limit: 2g
+    depends_on:
+      mysql-primary:
+        condition: service_healthy
+    volumes:
+      - mysql_replica_data:/bitnami/mysql/data
+    environment:
+      - MYSQL_REPLICATION_MODE=slave
+      - MYSQL_EXTRA_FLAGS=--server-id=2
+      - MYSQL_MASTER_HOST=mysql-primary
+      - MYSQL_MASTER_PORT_NUMBER=3306
+      - MYSQL_MASTER_ROOT_USER=root
+      # Seed the replica from a consistent mysqldump of the primary (includes
+      # the accounts and application database) and start at its binlog position.
+      - MYSQL_REPLICATION_SLAVE_DUMP=true
+      - 'MYSQL_MASTER_ROOT_PASSWORD=${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in replica.env}'
+      - 'MYSQL_REPLICATION_USER=${MYSQL_REPLICATION_USER:?Set MYSQL_REPLICATION_USER in replica.env}'
+      - 'MYSQL_REPLICATION_PASSWORD=${MYSQL_REPLICATION_PASSWORD:?Set MYSQL_REPLICATION_PASSWORD in replica.env}'
+      # Root credentials are copied from the primary by the dump; the same
+      # value is exposed here for local administration/inspection.
+      - 'MYSQL_ROOT_PASSWORD=${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in replica.env}'
+    healthcheck:
+      test: ['CMD-SHELL', 'MYSQL_PWD="$$MYSQL_ROOT_PASSWORD" mysqladmin -uroot -h "$$(hostname)" ping']
+      interval: 15s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
+
+volumes:
+  postgresql_primary_data:
+  postgresql_replica_data:
+  redis_primary_data:
+  redis_replica_data:
+  mongodb_primary_data:
+  mongodb_secondary_1_data:
+  mongodb_secondary_2_data:
+  rabbitmq_1_data:
+  rabbitmq_2_data:
+  rabbitmq_3_data:
+  mysql_primary_data:
+  mysql_replica_data:

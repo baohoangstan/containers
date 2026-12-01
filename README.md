@@ -141,6 +141,92 @@ Bitnami component archives and install Debian packages, so network access and
 availability of those artifacts are required even with a locally built base.
 The example credentials are for local development only; replace them before use.
 
+### Replicated development stack
+
+`compose.replica.example.yml` is a separate, single-host development topology:
+
+| Application | Topology | Automatic failover |
+| --- | --- | --- |
+| PostgreSQL | One primary and one streaming replica | No; promotion/routing is manual |
+| Redis | One primary and one replica | No; no Sentinel is included |
+| MongoDB | Three data-bearing replica-set members | Elections within the replica set |
+| RabbitMQ | Three clustered nodes | Queue-dependent; use quorum queues for replicated messages |
+| MySQL | One primary and one replica | No; promotion/routing is manual |
+
+This is **not multi-host high availability**: losing the Docker host loses all
+nodes. Replication is not a backup, and asynchronous replicas can lag. This
+example does not configure TLS for database, replication, or broker traffic;
+do not expose it to untrusted networks or use it as a production security baseline.
+The 12 containers need substantially more CPU, memory, and disk than the standalone
+stack. Optional CPU/memory examples are commented out; size limits and
+application caches for your workload before enabling them.
+
+Copy the separate credential template and replace every development-only secret:
+
+```console
+cp replica.env.example replica.env
+docker compose --env-file replica.env -f compose.replica.example.yml config --quiet
+docker compose --env-file replica.env -f compose.replica.example.yml build
+docker compose --env-file replica.env -f compose.replica.example.yml up -d --no-build --pull never
+docker compose --env-file replica.env -f compose.replica.example.yml ps
+```
+
+`replica.env` is ignored by Git. Always supply `--env-file replica.env` for this
+stack; Compose does not automatically load that filename. The same Minideb and
+download prerequisites described above apply. Use fresh, per-node named volumes;
+do not attach the standalone stack's data directories or copy one node's volume
+onto another. Bootstrap credentials and cluster secrets must remain consistent
+across nodes; changing the env file does not rotate initialized database users.
+Compose health dependencies order initial bootstrap; they are not an ongoing
+failover controller. For recovery after elections, prolonged downtime, or lost
+replication logs, follow each application's recovery procedure rather than
+assuming `depends_on` will repair or reseed an existing cluster.
+
+Published ports bind only to `127.0.0.1` and differ from the standalone stack:
+
+| Endpoint | Host port | Internal endpoint |
+| --- | --- | --- |
+| PostgreSQL writes | 15432 | `postgresql-primary:5432` |
+| Redis writes | 16379 | `redis-primary:6379` |
+| MongoDB members | 37017, 37018, 37019 | `mongodb-primary:27017`, `mongodb-secondary-1:27017`, `mongodb-secondary-2:27017` |
+| RabbitMQ AMQP / management | 15673 / 25673 | `rabbitmq-1:5672` / `rabbitmq-1:15672` |
+| MySQL writes | 13306 | `mysql-primary:3306` |
+
+Connect Compose-network clients to internal service names. PostgreSQL, Redis,
+and MySQL clients must select a primary or replica explicitly; there is no
+load balancer or automatic client rerouting. RabbitMQ clients should use a
+multi-node address list on the Compose network and declare **durable quorum
+queues** when message replication is required. Clustering alone does not
+replicate classic queue contents, and only node 1 is exposed to the host.
+
+MongoDB advertises its internal service names. For full replica-set discovery,
+run clients on this Compose network and seed all three internal endpoints using
+the configured replica-set name. Host-side clients cannot resolve/reach these
+advertised addresses by default. For local diagnostics only, connect to
+`localhost:37017` with `directConnection=true`; this bypasses discovery and
+does **not** provide failover. After an election, that endpoint may be a secondary.
+
+After startup, inspect replication rather than relying only on container health:
+
+```console
+# PostgreSQL: primary should show one streaming replica.
+docker compose --env-file replica.env -f compose.replica.example.yml exec postgresql-primary sh -c 'PGPASSWORD="$POSTGRESQL_POSTGRES_PASSWORD" psql -h 127.0.0.1 -U postgres -d postgres -c "SELECT application_name, state, sync_state FROM pg_stat_replication;"'
+# Redis: inspect role, connected replicas, and link status on both nodes.
+docker compose --env-file replica.env -f compose.replica.example.yml exec redis-primary sh -c 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli info replication'
+docker compose --env-file replica.env -f compose.replica.example.yml exec redis-replica sh -c 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli info replication'
+# MongoDB: expect one PRIMARY and two SECONDARY members once synchronized.
+docker compose --env-file replica.env -f compose.replica.example.yml exec mongodb-primary sh -c 'mongosh --quiet --host 127.0.0.1 --username "$MONGODB_ROOT_USER" --password "$MONGODB_ROOT_PASSWORD" --authenticationDatabase admin --eval "rs.status().members.map(m => ({name: m.name, state: m.stateStr}))"'
+# RabbitMQ: expect three running nodes; quorum membership is queue-specific.
+docker compose --env-file replica.env -f compose.replica.example.yml exec rabbitmq-1 rabbitmqctl cluster_status
+# MySQL: inspect receiver/applier thread status and replication errors.
+docker compose --env-file replica.env -f compose.replica.example.yml exec mysql-replica sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -h 127.0.0.1 -u root -e "SHOW REPLICA STATUS\\G"'
+```
+
+These inspection commands are a starting point, not a failover or data-consistency
+test. Verify writes appear on replicas with application-specific checks before
+depending on this topology. No live replication or failover test is implied by
+successful `docker compose config` validation.
+
 ### Run an individual application
 
 The main folder of each application contains a functional `docker-compose.yml` file. Run the application using it as shown below:
